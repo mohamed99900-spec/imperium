@@ -95,6 +95,12 @@
   .abtn.on span{color:#1a1206;background:linear-gradient(180deg,#ffe1a0,#d79f33);border-color:#fff0c8}
   .abtn:active i{transform:translateY(1px)}
 
+  #sndBtn{display:flex;align-items:center;gap:5px;background:rgba(6,26,32,.6);border:1px solid rgba(233,201,106,.3);
+    color:#f6e7b8;font-family:inherit;font-size:11px;font-weight:900;padding:3px 9px;border-radius:2px;cursor:pointer;
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.10)}
+  #sndBtn.off{color:#8d97a6;border-color:rgba(150,162,172,.28)}
+  #sndBtn i{font-style:normal;font-size:12px}
+
   /* ---------- centred dialog ---------- */
   #sys{position:fixed;inset:0;z-index:9;display:flex;align-items:center;justify-content:center;padding:34px 10px 76px;
     background:radial-gradient(ellipse at 50% 45%,rgba(6,10,14,.58),rgba(3,5,8,.80))}
@@ -339,6 +345,7 @@
   <div class="chip"><i>▲</i><b id="pbArmy">-</b></div>
   <div class="chip"><i>✶</i><b id="pbStab">-</b></div>
   <div class="chip"><i>⚑</i><b id="pbName">-</b></div>
+  <button id="sndBtn" title="الصوت"><i>♪</i><span id="sndLbl">الصوت</span></button>
   <div class="grow"></div>
 </div>
 <div id="clock">
@@ -797,6 +804,7 @@ function startWar(attId, defId, silent) {
   if ((A.pact || []).indexOf(defId) !== -1 || (A.ally || []).indexOf(defId) !== -1) return false;
   A.atWar = defId; D.atWar = attId; A.lastWar = day;
   wars.push({ att: attId, def: defId, prog: 0, days: 0 });
+  if (attId === playerId || defId === playerId) { SFX.boom(); SFX.go('war'); }
   recolor(attId); recolor(defId);
   if (attId === playerId) toast(`${T('declare')}: ${nameOf(D)}`);
   else if (defId === playerId) toast(`${nameOf(A)} ${T('declare')}!`);
@@ -814,6 +822,7 @@ function endWar(w, reason) {
   const A = C[w.att], D = C[w.def];
   A.atWar = null; D.atWar = null;
   const i = wars.indexOf(w); if (i >= 0) wars.splice(i, 1);
+  if ((w.att === playerId || w.def === playerId) && !C[playerId].atWar) SFX.go('game');
   recolor(w.att); recolor(w.def);
   if (reason === 'win') {
     A.stability = Math.max(0, A.stability - 6);
@@ -1239,7 +1248,108 @@ function setLang(code) {
   applyLang(); buildLangMenu(); $('langMenu').classList.add('hide');
 }
 $('langBtn').addEventListener('click', () => { buildLangMenu(); $('langMenu').classList.toggle('hide'); });
+
+/* ================= AUDIO ================= */
+const SFX = (() => {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  let ctx = null, master = null, muted = false, cur = null, step = 0, t0 = 0, timer = null, notes = 0;
+  try { muted = localStorage.getItem('imp_snd') === 'off'; } catch (e) {}
+
+  function ready() {
+    if (!AC) return false;
+    if (!ctx) {
+      ctx = new AC();
+      master = ctx.createGain();
+      master.gain.value = muted ? 0 : 0.72;
+      master.connect(ctx.destination);
+    }
+    if (ctx.state === 'suspended') { try { ctx.resume(); } catch (e) {} }
+    return true;
+  }
+  function vol() { if (ctx) master.gain.setTargetAtTime(muted ? 0 : 0.72, ctx.currentTime, 0.06); }
+  function label() {
+    const b = document.getElementById('sndBtn'); if (!b) return;
+    b.classList.toggle('off', muted);
+    const i = b.querySelector('i'); if (i) i.textContent = muted ? '✕' : '♪';
+    const l = document.getElementById('sndLbl'); if (l) l.textContent = muted ? 'صامت' : 'الصوت';
+  }
+  function tone(f, t, dur, type, v, glide) {
+    if (!ctx) return;
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(f, t);
+    if (glide) o.frequency.exponentialRampToValueAtTime(Math.max(20, glide), t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, v), t + Math.min(0.09, dur * 0.3));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(master); o.start(t); o.stop(t + dur + 0.03); notes++;
+  }
+  function hit(t, dur, v, hp) {
+    if (!ctx) return;
+    const n = Math.max(1, Math.floor(ctx.sampleRate * dur));
+    const buf = ctx.createBuffer(1, n, ctx.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    const src = ctx.createBufferSource(); src.buffer = buf;
+    const f = ctx.createBiquadFilter(); f.type = hp ? 'highpass' : 'lowpass';
+    f.frequency.value = hp || 900;
+    const g = ctx.createGain(); g.gain.value = v;
+    src.connect(f); f.connect(g); g.connect(master); src.start(t); notes++;
+  }
+  const NOTE = { D2: 73.42, A2: 110, D3: 146.83, F3: 174.61, Ab3: 207.65, A3: 220, C4: 261.63, D4: 293.66, F4: 349.23, A4: 440 };
+  function play(i, t, sd) {
+    if (cur === 'menu' || cur === 'game') {
+      const slow = cur === 'game';
+      if (i % (slow ? 8 : 12) === 0) { tone(NOTE.D2, t, 4.2, 'sine', 0.16); }
+      if (i % (slow ? 8 : 12) === 0) { tone(NOTE.D3, t, 3.4, 'triangle', 0.05); tone(NOTE.F3, t, 3.4, 'triangle', 0.042); tone(NOTE.A3, t, 3.4, 'triangle', 0.038); }
+      if (!slow) {
+        const mel = [0, 3, 6, 10, 13, 18, 21, 26];
+        if (mel.indexOf(i % 32) !== -1) {
+          const seq = [NOTE.D4, NOTE.F4, NOTE.A4, NOTE.C4, NOTE.A4, NOTE.F4];
+          tone(seq[(i / 1 | 0) % seq.length], t, 1.6, 'sine', 0.055);
+        }
+      }
+    } else if (cur === 'war') {
+      if (i % 4 === 0) { tone(120, t, 0.26, 'sine', 0.5, 44); }
+      if (i % 8 === 4) { hit(t, 0.13, 0.16, 1800); }
+      if (i % 2 === 0) {
+        const os = [NOTE.D3, NOTE.F3, NOTE.Ab3, NOTE.D3, NOTE.Ab3, NOTE.F3];
+        tone(os[(i / 2 | 0) % os.length], t, 0.15, 'sawtooth', 0.055);
+      }
+      if (i % 32 === 0) { tone(NOTE.D3, t, 1.5, 'sawtooth', 0.045); tone(NOTE.Ab3, t, 1.5, 'sawtooth', 0.04); }
+    }
+  }
+  function sched() {
+    if (!ctx || !cur) return;
+    const sd = cur === 'war' ? 0.16 : cur === 'game' ? 0.5 : 0.30;
+    while (t0 < ctx.currentTime + 0.5) { play(step, t0, sd); t0 += sd; step++; }
+  }
+  function go(kind) {
+    if (!ready()) return;
+    if (cur === kind) return;
+    cur = kind; step = 0; t0 = ctx.currentTime + 0.08;
+    if (!timer) timer = setInterval(sched, 120);
+    sched();
+  }
+  function stop() { cur = null; if (timer) { clearInterval(timer); timer = null; } }
+  return {
+    go, stop,
+    ready,
+    tap() { if (!ready() || muted) return; const t = ctx.currentTime; tone(1180, t, 0.05, 'square', 0.05); hit(t, 0.03, 0.05, 2600); },
+    boom() { if (!ready() || muted) return; const t = ctx.currentTime; tone(180, t, 0.9, 'sine', 0.55, 38); hit(t, 0.42, 0.3, 0); tone(NOTE.D3, t + 0.02, 1.3, 'sawtooth', 0.05); tone(NOTE.Ab3, t + 0.02, 1.3, 'sawtooth', 0.045); },
+    war() { if (!ready()) return; go('war'); },
+    stats() { return { theme: cur, muted: muted, notes: notes, state: ctx ? ctx.state : 'none', gain: master ? Math.round(master.gain.value * 100) / 100 : null }; },
+    toggle() { muted = !muted; ready(); vol(); label(); try { localStorage.setItem('imp_snd', muted ? 'off' : 'on'); } catch (e) {} },
+    isMuted() { return muted; }
+  };
+})();
+document.getElementById('sndBtn').addEventListener('click', () => { SFX.toggle(); });
+document.addEventListener('pointerdown', (e) => {
+  const b = e.target && e.target.closest ? e.target.closest('button') : null;
+  if (b && !b.disabled) SFX.tap();
+}, true);
+
 $('playBtn').addEventListener('click', () => {
+  SFX.go('menu');
   $('menu').classList.add('hide');
   pickMode = true; pickEl.classList.remove('hide');
   document.body.classList.remove('menu');
@@ -1247,7 +1357,7 @@ $('playBtn').addEventListener('click', () => {
   refit();
   updatePBar();
 });
-$('startBtn').addEventListener('click', () => { if (selected) startGame(selected); });
+$('startBtn').addEventListener('click', () => { if (selected) { SFX.go('game'); startGame(selected); } });
 $('continueBtn').addEventListener('click', () => { if (!loadGame()) toast(T('notEnough')); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) saveGame(); });
 pauseBtn.addEventListener('click', () => { if (!pickMode) { paused = !paused; updateTop(); } });
@@ -2791,6 +2901,7 @@ document.getElementById('evBody').addEventListener('click', e => {
 });
 
 window.__imp = {
+  sfx: SFX,
   dbg: () => ({ zf: ZFIT, zoom, cam: camera.position.toArray().map(v=>+v.toFixed(1)), pos: mapGroup.position.toArray().map(v=>+v.toFixed(1)), aspect: camera.aspect, w: innerWidth, h: innerHeight, fov: camera.fov }),
   state: () => ({
     day, date: dateStr(), speed, paused, pickMode, playerId, selected, gameOver,
